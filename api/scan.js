@@ -3,6 +3,10 @@
 // JEDER liefert direkt sein eigenes JSON-Fragment. Kein vierter "Synthese"-Call
 // mehr nötig — das Zusammenfügen passiert in normalem JavaScript (Millisekunden),
 // nicht über einen weiteren, langsamen Claude-Aufruf.
+//
+// v3.1: Spot-/Longterm-Holder-Bereich ergänzt (Abschnitt 6c des Prompts).
+//       Call B holt zusätzlich MVRV, 200-Tage-MA und Realized Price.
+//       Neuer computeSpotConfluence() rechnet den Spot-Score (0-7) lokal.
 
 import Anthropic from "@anthropic-ai/sdk";
 
@@ -61,15 +65,17 @@ Antworte NUR mit einem JSON-Block in \`\`\`json, exakt:
 }
 
 // ---------------------------------------------------------------
-// CALL B: Markt-Daten + Makro — max. 2 Suchen
+// CALL B: Markt-Daten + Makro + SPOT-DATEN — max. 2 Suchen
+// (v3.1: zusätzlich MVRV, 200-Tage-MA, Realized Price für den Spot-Score)
 // ---------------------------------------------------------------
 async function fetchMarketAndMacro() {
   const response = await anthropic.messages.create({
     model: "claude-sonnet-4-6",
-    max_tokens: 1200,
+    max_tokens: 1400,
     tools: [{ type: "web_search_20250305", name: "web_search" }],
     system: `Hole aktuelle Bitcoin-Marktdaten. Nutze MAXIMAL 2 web_search Aufrufe.
-Suche 1: BTC-Preis, 24h-Bewegung, Open Interest, Funding Rate, 24h-Liquidationen, Fear&Greed.
+Suche 1: BTC-Preis, 24h-Bewegung, Open Interest, Funding Rate, 24h-Liquidationen, Fear&Greed,
+PLUS für die Langzeit-Bewertung: MVRV-Ratio, 200-Tage-MA (SMA200) und Realized Price.
 Suche 2: FOMC/CPI/PPI heute oder letzte 24-48h? Was entschieden, wie reagierte der Markt,
 warum relevant? Das ist die wichtigste Info im ganzen Scan.
 
@@ -78,9 +84,10 @@ Antworte NUR mit einem JSON-Block in \`\`\`json, exakt:
   "change24h": <number>,
   "derivatives": {"oi": "<string>", "funding": "<string>", "liq24h": "<string>"},
   "fearGreed": <number>,
+  "spot": {"mvrv": <number|null>, "sma200": <number|null>, "realizedPrice": <number|null>},
   "macro": [{"event": "<string>", "time": "<string>", "flag": "NO-TRADE|REDUCED SIZE|EVENT RISK|OK", "urgent": <boolean>, "impact": "<string>"}]
 }`,
-    messages: [{ role: "user", content: "Hole die Marktdaten und den Makro-Status, liefere das JSON." }],
+    messages: [{ role: "user", content: "Hole die Marktdaten, Spot-Bewertungsdaten und den Makro-Status, liefere das JSON." }],
   });
   const text = response.content.filter((b) => b.type === "text").map((b) => b.text).join("\n");
   return extractJson(text) || {};
@@ -111,8 +118,7 @@ Antworte NUR mit einem JSON-Block in \`\`\`json, exakt:
 }
 
 // ---------------------------------------------------------------
-// Konfluenz-Score wird aus den geholten Daten lokal berechnet (kein Claude-Call,
-// reine Logik, kostet keine Zeit)
+// Konfluenz-Score (Futures) wird aus den geholten Daten lokal berechnet
 // ---------------------------------------------------------------
 function computeConfluence(chart, market) {
   const macroUrgent = (market.macro || []).some((m) => m.urgent);
@@ -152,6 +158,66 @@ function computeConfluence(chart, market) {
   };
 }
 
+// ---------------------------------------------------------------
+// SPOT-/LONGTERM-KONFLUENZ (Abschnitt 6c) — eigener Score, 0-7
+// Bewertet Akkumulation statt Timing. Nutzt vorhandene Daten + die neuen
+// Spot-Daten (MVRV, SMA200) aus Call B.
+// ---------------------------------------------------------------
+function computeSpotConfluence(chart, market) {
+  const price = Number(chart.price) || null;
+  const spot = market.spot || {};
+  const mvrv = spot.mvrv != null ? Number(spot.mvrv) : null;
+  const sma200 = spot.sma200 != null ? Number(spot.sma200) : null;
+  const fearGreed = market.fearGreed != null ? Number(market.fearGreed) : null;
+  const htfBull = (chart.htf?.bias || "").toLowerCase().includes("bull");
+
+  // ETF: über 7 Tage netto positiv? (vorhanden sind die letzten Tage)
+  const etfNetPositive = (market.etf || []).filter((e) => (e.value || "").startsWith("+")).length
+    >= (market.etf || []).filter((e) => (e.value || "").startsWith("-")).length
+    && (market.etf || []).length > 0;
+
+  // Preis am oder unter dem 200-Tage-MA = historisch günstige Akkumulationszone
+  const priceBelowSma200 = (price != null && sma200 != null) ? price <= sma200 * 1.05 : false;
+
+  // MVRV < 1,5 = Unterbewertung (klassisches Akkumulations-Signal)
+  const mvrvUndervalued = (mvrv != null) ? mvrv < 1.5 : false;
+
+  // Golden Pocket / Bullish OB im HTF sichtbar?
+  const inHtfDemand = (chart.smc || "").toLowerCase().includes("bullish")
+    || (chart.fibonacci || "").toLowerCase().includes("0.6")
+    || (chart.fibonacci || "").toLowerCase().includes("golden");
+
+  const spotChecks = [
+    { label: "Preis am/unter 200-Tage-MA (günstige Zone)", ok: priceBelowSma200 },
+    { label: "HTF in Akkumulation / frühem Aufwärtszyklus", ok: htfBull },
+    { label: "MVRV signalisiert Unterbewertung (< 1,5)", ok: mvrvUndervalued },
+    { label: "ETF-Flows mittelfristig netto positiv", ok: etfNetPositive },
+    { label: "Fear & Greed im Angst-Bereich (< 40)", ok: (fearGreed != null && fearGreed < 40) },
+    { label: "Preis in HTF Demand / Golden Pocket", ok: inHtfDemand },
+    { label: "Kein Überhitzungs-Signal (MVRV < 3)", ok: (mvrv == null ? true : mvrv < 3) },
+  ];
+
+  const score = spotChecks.filter((c) => c.ok).length;
+
+  // Empfehlung nach Score-Tabelle aus Abschnitt 6c
+  let recommendation, zone;
+  if (score >= 6) { recommendation = "Prime Akkumulationszone — aggressiv akkumulieren"; zone = "prime"; }
+  else if (score >= 4) { recommendation = "Solide Zone — Standard-DCA fortsetzen"; zone = "solide"; }
+  else if (score >= 2) { recommendation = "Neutral / fair bewertet — DCA reduzieren, Reserve halten"; zone = "neutral"; }
+  else { recommendation = "Überhitzt / teuer — Akkumulation pausieren, ggf. Teilgewinne"; zone = "teuer"; }
+
+  return {
+    spot: {
+      score,
+      max: 7,
+      zone,
+      recommendation,
+      data: { mvrv, sma200, realizedPrice: spot.realizedPrice ?? null },
+    },
+    spotChecks,
+  };
+}
+
 function buildDecision(chart, market, confluence) {
   const macroUrgent = (market.macro || []).some((m) => m.urgent);
   if (macroUrgent) {
@@ -187,6 +253,7 @@ export default async function handler(req, res) {
     ]);
 
     const { confluence, longChecks, shortChecks } = computeConfluence(chart, market);
+    const { spot, spotChecks } = computeSpotConfluence(chart, market);
     const decision = buildDecision(chart, market, confluence);
 
     const structured = {
@@ -198,6 +265,8 @@ export default async function handler(req, res) {
       confluence,
       longChecks,
       shortChecks,
+      spot,
+      spotChecks,
       derivatives: market.derivatives ?? {},
       etf: market.etf ?? [],
       macro: market.macro ?? [],
@@ -213,7 +282,8 @@ export default async function handler(req, res) {
       `FIBONACCI: ${chart.fibonacci || "—"}`,
       `SMART MONEY CONCEPTS: ${chart.smc || "—"}`,
       ``,
-      `KONFLUENZ: Long ${confluence.long}/8 | Short ${confluence.short}/8`,
+      `KONFLUENZ (Futures): Long ${confluence.long}/8 | Short ${confluence.short}/8`,
+      `SPOT/LONGTERM: ${spot.score}/7 — ${spot.recommendation}`,
     ].join("\n");
 
     return res.status(200).json({
