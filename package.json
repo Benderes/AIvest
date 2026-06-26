@@ -1,0 +1,13 @@
+{
+  "name": "aivest",
+  "version": "3.1.0",
+  "description": "KI-gestütztes Bitcoin-Analyse-Tool — Chart hochladen, Scan, Trading-Entscheidung",
+  "private": true,
+  "scripts": {
+    "dev": "vercel dev",
+    "test": "node tests/scan.test.js"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^0.32.0"
+  }
+}
